@@ -1776,9 +1776,17 @@ def _llm_attempts():
     # GGUF («task-execution machine») — он ломает личность Джарвиса.
     # Лечим: оригинальный шаблон Qwen через --chat-template-file.
     _tpl = os.path.join(BASE, "chat_template_qwen_orig.jinja")
+    # v3.38.1 (Task 209, 09.12, вопрос Шефа «почему бы не использовать
+    # ОЗУ»): -cram N МБ — KV-кэш и рабочие буферы частично уходят в ОЗУ,
+    # VRAM освобождается. Живая проба ПК2: ctx 32768 + -cram 12288 —
+    # сервер ПОДНЯЛСЯ (n_ctx_slot=32768, health ok, ответ «работает»),
+    # ОЗУ свободно после старта 21.5/31.9 ГБ. llm_ctx в config.json
+    # теперь можно ставить 32768 — KV поедет в ОЗУ, не в VRAM.
+    # llm_cram в config.json (МБ, дефолт 6144 = безопасно всегда).
+    cram = str(CFG.get("llm_cram", "6144"))
     common = ["--host", "127.0.0.1", "--port", "1234", "-a", MODEL_ID,
               "-c", ctx, "-np", slots, "-fa", "on",
-              "-ctk", "q8_0", "-ctv", "q8_0"]
+              "-ctk", "q8_0", "-ctv", "q8_0", "-cram", cram]
     if os.path.exists(_tpl):
         common = ["--chat-template-file", _tpl] + common
     tail = ["--threads", str(CFG.get("llm_threads", "6"))]
@@ -7156,7 +7164,12 @@ def hist_load():
 
 def hist_append(user_text, assistant_text):
     h = hist_load()
-    h.append({"role": "user", "content": user_text[:1000],
+    # v3.38.1 (Task 209, 09.12): обрезка 1000 симв. рвала ответ
+    # ПОСЕРЕДИ ФРАЗЫ («...страницу поиска с твоими |») — следующее «да»
+    # Шефа падало в пустоту, на которую отвечать нечего. Теперь лимит
+    # 2000 И рез по границе слова с честным «…».
+    _cut = lambda s: (s[:2000].rsplit(" ", 1)[0] + "…") if len(s) > 2000 else s
+    h.append({"role": "user", "content": _cut(str(user_text)),
               "ts": time.strftime("%d.%m %H:%M")})
     _a = (assistant_text or "").strip()
     # v3.9.2: АНТИ-ЗАТУХАНИЕ — обрывки («Шеф, я», «Ше…») в память НЕ
@@ -7164,7 +7177,7 @@ def hist_append(user_text, assistant_text):
     # самозатухают (живой сбой 06.11 13:23: генерация 6 токенов и EOS)
     if 0 < len(_a) < 12:
         _a = "(ответ оборвался)"
-    h.append({"role": "assistant", "content": _a[:1000],
+    h.append({"role": "assistant", "content": _cut(_a),
               "ts": time.strftime("%d.%m %H:%M")})
     # v3.9.0 «ПАМЯТЬ ГЛУБЖЕ»: хранение 96 (было 40); вытесненное — в
     # дневник diary.jsonl (ротация ~2 МБ): старые обмены не теряются,
@@ -7210,7 +7223,9 @@ def hist_msgs(h):
                 re.fullmatch(r"\((веб: ответ сорвался|"
                              r"заявил без инструмента)\)", c.strip()):
             continue
-        out.append({"role": m.get("role", "user"), "content": c[:1000]})
+        # v3.38.1 (Task 209): окно истории в LLM 1000 -> 2000 (вместе
+        # с лимитом hist_append; _pack_for_ctx/компакция ужмут при нужде)
+        out.append({"role": m.get("role", "user"), "content": c[:2000]})
     return out
 
 FRESH_RE = re.compile(r"(курс|цен[аыу]|стоит|новост|новинк|что\s+нового|погод|сегодня|сейчас|"

@@ -836,8 +836,12 @@ class Handler(BaseHTTPRequestHandler):
                 final_txt += "\n⏹ (остановлено Шефом)"
             emit({"type": "done", "text": final_txt})
             _final_txt_holder[0] = final_txt
-            # v2 (Task 89): общая история + зеркало + дубль в Telegram
-            jarvis.hist_append(disp, final_txt)
+            # v3.38.1 (Task 209, 09.12): двойной hist_append УБРАЛ —
+            # историю хода пишет brain_core.brain_loop ОДИН раз; второй
+            # записывал КАЖДЫЙ веб-ход дважды (живые дубли 13:26/13:31/
+            # 13:38 в history.json), и модель в следующих ходах видела
+            # «себя», повторяющего то же самое. Зеркало и дубль в TG —
+            # остаются, это работа канала, а не память.
             jarvis.mirror_append("web", "jarvis", final_txt)
             try:
                 jarvis.tg("sendMessage",
