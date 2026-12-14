@@ -298,6 +298,11 @@ import urllib.request, urllib.parse, urllib.error
 import queue   # v3.31.0 (Task 183): очередь сообщений — мозг больше не глушит канал
 import ssl, uuid   # v3.21.0: GigaChat (TLS Минцифры + RqUID OAuth)
 import ctypes
+try:
+    import paramiko  # v3.41.1 (Task 213): run_ssh (установлен на ПК2)
+    SSH_OK = True
+except ImportError:
+    SSH_OK = False
 try:  # v3.3.0: физические пиксели экрана — 4K@200% без виртуализации
     ctypes.windll.shcore.SetProcessDpiAwareness(2)  # PER_MONITOR_AWARE
 except Exception:
@@ -5314,6 +5319,7 @@ OK» НЕ равна проверке «функция работает» (пр�
 - фокус {"что":"вкл|выкл|статус|список","сайты":"youtube.com vk.com"} — режим фокуса: отвлекающие сайты закрываются на уровне Windows (hosts), браузером не обойти. Без «сайты» — стандартный список (ютуб, вк, твиттер, инстаграм, тикток, твич, реддит, фейсбук)
 - экранное_время {"дней":"1"} — сколько часов за какие программы просидел Шеф (отчёт по окнам за сутки или до 7 дней)
 - торренты {"что":"список|удалить","какая":"имя раздачи или пусто=все","файлы":"да|нет"} — uTorrent: «список» покажет раздачи и пути данных; «удалить» очищает список (клиент перезапускается и стартует ПУСТЫМ — это нормальный результат). «файлы»=«да» — удалить и скачанные данные с диска (необратимо; ставь только когда Шеф ЯВНО приказал удалить вместе с файлами, иначе спроси его одним коротким вопросом).
+- run_ssh {"хост":"имя из реестра","cmd":"команда"} — КОМАНДА НА СЕРВЕРЕ по SSH (реестр: PC2/MSK/...). Это ЕДИНСТВЕННЫЙ путь к серверам: НЕ гоняй их через run_ps. Указывай хост именем из реестра, команду — одну строку. Таймаут по умолчанию 60 c.
 - run_ps {"cmd":"<PowerShell>"} — ЛЮБАЯ команда PowerShell от имени АДМИНИСТРАТОРА: чтение, создание, удаление, реестр, службы, установка и запуск программ, скачивание, настройки системы — ВСЁ РАЗРЕШЕНО. Вывод вернётся тебе следующим сообщением.
 
 ИНТЕРНЕТ И API (у тебя ЕСТЬ доступ, никогда не говори «нет доступа»):
@@ -5825,8 +5831,122 @@ def file_grep(pattern, path="D:\\", glob_pat="*", limit=30):
 
 # ---------------- v3.39.0 (Task 212) СВЯЗКА С OPENCODE: брат-кодер ------------
 
+# v3.41.0 (Task 213): реестр SSH-хостов из config.json
+SSH_HOSTS = CFG.get("ssh_hosts") or {}
+ARGS_CONFIRM = [""]  # confirm-флаг текущего tool-вызова
+
 OC_EXE = CFG.get("oc_exe") or r"D:\Jarvis\opencode\opencode.exe"
 OC_TIMEOUT = int(CFG.get("oc_timeout") or 600)
+
+
+# ============ v3.41.0 (Task 213) run_ssh: ходить по серверам ==========
+# (приказ Шефа «научим Джарвиса ходить по серверам, как ты это делаешь»)
+# Реестр в config.json: "ssh_hosts": {"имя": {"addr":..., "port":22,
+# "user":..., "key":путь-к-ключу, "jump":"имя-jump-хоста или пусто"}}.
+# Подключение paramiko: jump-цепочка (проброс канала direct-tcpip через
+# transport jump-хоста), затем auth_publickey на цель. exec_command с
+# таймаутом, stdout+stderr, лимит вывода, журнал каждого хода.
+
+def _ssh_jump_channel(jump_name):
+    """Открыть канал до цели ЧЕРЕЗ jump-хост SSH_HOSTS[jump_name]."""
+    j = SSH_HOSTS[jump_name]
+    jc = paramiko.SSHClient()
+    jc.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    jkey = j.get("key") or ""
+    if jkey and os.path.isfile(jkey):
+        jc.connect(j["addr"], port=int(j.get("port") or 22),
+                   username=j.get("user") or "root",
+                   key_filename=jkey, timeout=20,
+                   allow_agent=False, look_for_keys=False)
+    else:
+        jc.connect(j["addr"], port=int(j.get("port") or 22),
+                   username=j.get("user") or "root",
+                   password=j.get("pass") or "", timeout=20,
+                   allow_agent=False, look_for_keys=False)
+    return jc
+
+
+def run_ssh(host, cmd, timeout=60):
+    if not SSH_OK:
+        return ("paramiko не установлен в D:\\Jarvis\\python — "
+                "скажи Шефу (pip install paramiko)")
+    """v3.41.0: команда на сервере из реестра SSH_HOSTS (через jump
+    если задан). Возврат: 'EXIT n\n<stdout>\nSTDERR:<stderr>'."""
+    host, cmd = str(host or "").strip(), str(cmd or "").strip()
+    if not host:
+        return ("укажи хост из реестра SSH_HOSTS: %s" %
+                ", ".join(sorted(SSH_HOSTS)) if SSH_HOSTS else
+                "реестр ssh_hosts пуст — скажи Шефу, пусть заполнит")
+    if not cmd:
+        return "пустая команда"
+    if host not in SSH_HOSTS:
+        return ("нет такого хоста в реестре: %s (есть: %s)"
+                % (host, ", ".join(sorted(SSH_HOSTS))))
+    h = SSH_HOSTS[host]
+    # read-only гейт: СЕРВЕРЫ = чувствительное, только чтение без confirm
+    if approval_level() == "read_only":
+        journal("read-only: run_ssh %s отклонён: %s" % (host, cmd[:150]))
+        return _readonly_deny("команда SSH на %s" % host)
+    verdict = guard_hard(cmd)
+    if verdict == "DENY":
+        journal("ЗАКОН ШЕФА: ОТКАЗ run_ssh %s: %s" % (host, cmd[:200]))
+        return ("ЗАКОН ШЕФА (З1/З2): пароли и денежные операции мне "
+                "запрещены насовсем — не выполняю ни при каких условиях.")
+    if verdict == "CONFIRM" and str(args_confirm()).lower() not in ("да", "yes", "y", "true"):
+        return ("подтверди Шефу: команда %r на %s необратима, "
+                "выполни повторно с \"confirm\":\"да\"."
+                % (cmd[:80], host))
+    journal("run_ssh %s: %s" % (host, cmd[:150]))
+    jump = str(h.get("jump") or "").strip()
+    try:
+        cli = paramiko.SSHClient()
+        cli.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        addr, port = h["addr"], int(h.get("port") or 22)
+        user, key = h.get("user") or "root", h.get("key") or ""
+        if jump:
+            # jump-цепочка: канал direct-tcpip через jump-транспорт
+            jh = _ssh_jump_channel(jump)
+            sock = jh.get_transport().open_channel(
+                "direct-tcpip", (addr, port), ("127.0.0.1", 0))
+            if key and os.path.isfile(key):
+                cli.connect(addr, port=port, username=user, sock=sock,
+                            key_filename=key, timeout=25,
+                            allow_agent=False, look_for_keys=False)
+            else:
+                cli.connect(addr, port=port, username=user, sock=sock,
+                            password=h.get("pass") or "", timeout=25,
+                            allow_agent=False, look_for_keys=False)
+            jh.close()
+        else:
+            if key and os.path.isfile(key):
+                cli.connect(addr, port=port, username=user,
+                            key_filename=key, timeout=25,
+                            allow_agent=False, look_for_keys=False)
+            else:
+                cli.connect(addr, port=port, username=user,
+                            password=h.get("pass") or "", timeout=25,
+                            allow_agent=False, look_for_keys=False)
+    except Exception as e:
+        return ("SSH %s: не подключился (%s). Проверь реестр "
+                "ssh_hosts и ключи." % (host, e))
+    try:
+        si, so, se = cli.exec_command(cmd, timeout=int(timeout or 60))
+        out = so.read().decode("utf-8", "replace").strip()
+        err = se.read().decode("utf-8", "replace").strip()
+        code = so.channel.recv_exit_status()
+    except Exception as e:
+        cli.close()
+        return ("SSH %s: команда упала (%s)" % (host, e))
+    cli.close()
+    res = "EXIT %d\n%s" % (code, out[:3500])
+    if err:
+        res += "\nSTDERR: %s" % err[:800]
+    return res
+
+
+def args_confirm():
+    """v3.41.0: confirm-флаг текущего вызова (ставится диспетчером)."""
+    return ARGS_CONFIRM[0] if ARGS_CONFIRM else ""
 
 
 def oc_brat(task, workdir="", model="qwen/qwen3.8-27b"):
@@ -6937,6 +7057,18 @@ Get-ChildItem -LiteralPath '%s' -Recurse -Filter '%s' -EA SilentlyContinue -Erro
         # v3.37.0 (Task 207) КОДИНГ-АГЕНТ: правка/запись/лист/греп
         # v3.38.0 (Task 208) approval: пишущие файловые инструменты
         # гасятся режимом read_only (лист/греп/читать_файл — остаются)
+        if name in ("ssh", "run_ssh", "сервер"):
+            ARGS_CONFIRM[0] = str(args.get("confirm") or "")
+            try:
+                return run_ssh(str(args.get("хост") or args.get("host")
+                                    or args.get("сервер") or ""),
+                               str(args.get("cmd") or args.get("команда")
+                                   or args.get("что") or ""),
+                               int(args.get("таймаут") or
+                                   args.get("timeout") or 60))
+            finally:
+                ARGS_CONFIRM[0] = ""
+
         if name in ("брат", "opencode", "oc_brat", "кодинг_брат"):
             if approval_level() == "read_only":
                 journal("read-only: делегирование брату отклонено")
@@ -7366,17 +7498,23 @@ CONSIL_RE = re.compile(
     r"проверь\s+у\s+старших|проверь\s+старших|спроси\s+и\s+проверь|"
     r"сверь\s+(?:со\s+)?старшими|сверь\s+ответ|второе\s+мнение|консилиум|"
     r"проверь\s+ответ|перепроверь", re.I)
-BIG_RE = re.compile(
-    r"напиши\s+(?:код|программ\w*|скрипт|функци\w*|класс|алгоритм|запрос|"
-    r"sql|regex|регулярк)|"
+CODE_RE = re.compile(
+    r"напиши\s+(?:код|программ\w*|скрипт|функци\w*|класс|алгоритм|"
+    r"запрос|sql|regex|регулярк|приложени\w*)|"
     r"составь\s+(?:код|программ\w*|скрипт|алгоритм|запрос|sql|regex)|"
+    r"созда\w+\s+(?:программ\w*|приложени\w*|скрипт|сервис)|"
+    r"спроектируй\s+(?:приложени\w*|архитектур\w*|программ\w*)|"
+    r"архитектур\w*\s+(?:приложени|программ)|"
     r"реши\s+(?:задач|уравнен|пример|головоломк)|"
     r"оптимизиру\w+\s+(?:код|запрос|алгоритм|скрипт)|"
     r"найди\s+ошибк\w*\s+в\s+(?:коде|скрипте|программе|запросе)|"
-    r"спроектируй|спланируй\s+(?:архитектур|систем|проект)|"
-    r"архитектур\w*\s+(?:решени|приложени|систем)|"
+    r"выступи\s+в\s+роли\s+[^\n]{0,40}?(?:разработчик|программист|"
+    r"инженер|архитектор)", re.I)
+
+BIG_RE = re.compile(
     r"глубок(?:ий|о)\s+анализ|проанализируй|сравнительн\w*\s+анализ|"
-    r"стратеги\w+|исследован\w+", re.I)
+    r"стратеги\w+|исследован\w+|"
+    r"спланируй\s+(?:архитектур|систем|проект)", re.I)
 PRIVATE_RE = re.compile(
     r"парол|пин-?код|сид-?фраз|seed\s*phrase|private\s*key|"
     r"\bинн\b|\bснилс\b|паспорт|номер\w*\s+карт|\bcvv\b|\bcvc\b|"
@@ -7422,6 +7560,12 @@ def smart_mode(text):
         return "consilium"
     if CLOUD_RE.search(text):
         return "cloud"
+    # v3.42.0 (Task 214): КОДИНГ не эскалируется к старшим —
+    # маршрут брата v3.40 (промпт) решает сам: мозг получает задачу,
+    # зовёт oc_brat. Гига остаётся для знаний/стратегии/консилиума.
+    if (CODE_RE.search(text) and not PRIVATE_RE.search(text)
+            and not CLOUD_RE.search(text) and not CONSIL_RE.search(text)):
+        return "think"
     if (BIG_RE.search(text) and not PRIVATE_RE.search(text)
             and _senior_auto() and _cloud_ready()):
         return "big"
