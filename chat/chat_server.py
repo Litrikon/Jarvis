@@ -528,6 +528,14 @@ class Handler(BaseHTTPRequestHandler):
             WEB_STOP["busy"] = True
         _stop_fn = (lambda: (WEB_STOP["gen"] == _gen and WEB_STOP["stop"]))
         jarvis.turn_begin(disp or message)
+        # v3.44.0 (Task 217): маркер живого хода — рестарт чата не
+        # сможет его тихо съесть; finally сотрёт. Формат: gen\nвопрос(60)
+        try:
+            with open(jarvis.DATA + "\\turn_live.txt", "w",
+                      encoding="utf-8") as _tf:
+                _tf.write("%d\n%s" % (_gen, (disp or message)[:60]))
+        except Exception:
+            pass
         _final_txt_holder = [""]   # то, что дойдёт до turn_finish
         _web_files = []             # файлы этого хода для карточек «скачать»
         # v3.10 (Task 128): умный маршрут как в Telegram (коллега GLM — без)
@@ -543,6 +551,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Connection", "close")
         self.end_headers()
+
+        _client_gone = [False]   # v3.44.0: клиент ушёл — ход дожимаем
 
         def _emit_sw_photo(path, caption=""):
             """v3.30.0: фото от быстрых команд (kind=photo) в веб —
@@ -571,12 +581,22 @@ class Handler(BaseHTTPRequestHandler):
             return True
 
         def emit(obj):
+            # v3.44.0 (Task 217) «ХОД ПЕРЕЖИВАЕТ»: клиент ушёл (вкладка
+            # закрыта / прокси оборвал стрим) — ход НЕ бросаем. Раньше
+            # False возвращался наверх и brain_loop молча бросал ход
+            # («канал отвалился»): так терялись доклады длинных ходов
+            # брата (26 мин), пока Шефу не приходило НИЧЕГО. Теперь:
+            # писать некому — тихо пропускаем, но ход живёт: инструменты
+            # исполняются, финал в конце обязательно уйдёт в mirror+TG.
+            if _client_gone[0]:
+                return True
             try:
                 self.wfile.write((json.dumps(obj, ensure_ascii=False) + "\n").encode())
                 self.wfile.flush()
                 return True
             except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
-                return False
+                _client_gone[0] = True
+                return True
 
         try:
             if _want_voice and not message.strip() and not clean:
@@ -864,6 +884,11 @@ class Handler(BaseHTTPRequestHandler):
             # v3.32.0 (Task 185): ход кончился (любым исходом) — не активен
             with _STOP_LOCK:
                 WEB_STOP["busy"] = False
+            # v3.44.0 (Task 217): ход кончен — маркер живого хода снять
+            try:
+                os.remove(jarvis.DATA + "\\turn_live.txt")
+            except OSError:
+                pass
             # v3.15.0 (Task 136): конец хода — авто-урок в memory/lessons.json
             try:
                 jarvis.turn_finish(_final_txt_holder[0])
@@ -898,7 +923,30 @@ def main():
             time.sleep(0.8)
             os.startfile("http://127.0.0.1:%d" % PORT)
         threading.Thread(target=_open, daemon=True).start()
-    clog("чат-сервер запущен v3.32.0 «КНОПКА СТОП» (⏹ справа снизу — "
+    # v3.44.0 (Task 217) «РЕСТАРТ MID-ХОДА — НЕ ТИХО»: маркер живого
+    # хода остался от прошлого процесса — ход был оборван перезапуском.
+    # Шефу в TG честное предупреждение (тихой потери больше нет).
+    try:
+        with open(os.path.join(jarvis.DATA, "turn_live.txt"),
+                  encoding="utf-8") as _tf:
+            _gen, _q = (_tf.read().split("\n") + [""])[:2]
+        os.remove(os.path.join(jarvis.DATA, "turn_live.txt"))
+        try:
+            jarvis.tg("sendMessage",
+                      {"chat_id": jarvis.CHAT,
+                       "text": ("⚠️ Чат-сервер перезапустился во время "
+                                "хода (вопрос: «%s…»). Ход был прерван. "
+                                "Что успело сделаться — в зеркале; скажи "
+                                "«доложи итог» — соберу отчёт." % _q[:40])})
+        except Exception:
+            pass
+        clog("start: обнаружен оборванный ход (gen %s) — Шеф предупреждён"
+             % _gen)
+    except (OSError, ValueError):
+        pass
+    clog("чат-сервер запущен v3.44.0 «ХОД ПЕРЕЖИВАЕТ» (Task 217: клиент "
+         "ушёл — ход дожимается и доклад уходит; рестарт mid-хода — Шеф "
+         "предупреждён) + всё прежнее ("
          "прерывает рассуждения в любой момент) + всё прежнее "
          "(pid %s)" % os.getpid())
     while True:  # v2: serve_forever может упасть — цикл перезапускает
