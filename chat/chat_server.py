@@ -620,6 +620,50 @@ class Handler(BaseHTTPRequestHandler):
                       "text": "🏓 Локальный чат жив. Мозг: %s." %
                               ("на связи" if jarvis.llm_health() else "спит")})
                 return
+
+            # v3.45.1 (Task 223) КОДЕР: команда Шефа «кодер <задача>» —
+            # ДЕТЕРМИНИРОВАННЫЙ путь мимо мозга: OpenCode-движок напрямую,
+            # никакой LLM-менеджер в петле. Живой сбой 15.12: мозг-менеджер
+            # звал брата на вопрос-объяснение и молча умирал. Теперь: код
+            # перехватил -> запустил движок -> проверил файлы -> доложил.
+            _coder_m = None
+            for _kw in ("кодер", "брат ", "программист", "code bot"):
+                if message.lower().startswith(_kw):
+                    _coder_m = message[len(_kw):].strip(" :!,.-")
+                    break
+            if _coder_m:
+                import re as _re
+                _wd = r"E:\Projects"
+                _mm = _re.search(r"[вВ]\s+([A-Za-z]:\\[^\s:]+)", _coder_m)
+                if _mm:
+                    # [^\s:]+ — не глотать двоеточие/знаки препинания
+                    # в конце пути («в E:\X: опиши…» иначе давало
+                    # workdir «E:\X:» -> пустой снапшот -> дифф 0/0)
+                    _wd = _mm.group(1).rstrip(".,!?;")
+                    _coder_m = (_coder_m[:_mm.start()] +
+                                _coder_m[_mm.end():]).strip(" ,.-")
+                if not _coder_m:
+                    _coder_m = "продолжи работу в этой папке"
+                _txt = ("🤖 Кодер принял задачу: %s\n"
+                        "Папка: %s. Запускаю движок OpenCode (qwen3.8-27b), "
+                        "ходит 10-30 мин. Доклад с проверкой файлов придёт "
+                        "сюда автоматически." % (_coder_m[:300], _wd))
+                jarvis.mirror_append("web", "jarvis", _txt[:400])
+                emit({"type": "say", "text": _txt})
+                emit({"type": "done", "text": _txt})
+                jarvis.hist_append(disp, "[кодер принял] " + _coder_m[:600])
+                try:
+                    subprocess.Popen(
+                        [sys.executable,
+                         r"D:\Jarvis\code_bot.py",
+                         "--task", _coder_m, "--dir", _wd],
+                        cwd=r"D:\Jarvis",
+                        creationflags=0x08000000)
+                except Exception as _e:
+                    _txt2 = ("кодер не стартовал: %s — скажи Шефу" % _e)
+                    jarvis.mirror_append("web", "jarvis", _txt2[:400])
+                    emit({"type": "done", "text": _txt2})
+                return
             # v3.13.0 (Task 131): генерация удалена — честный отказ
             try:
                 _gone = bool(jarvis.GEN_GONE_RE.search(message))
@@ -944,7 +988,7 @@ def main():
              % _gen)
     except (OSError, ValueError):
         pass
-    clog("чат-сервер запущен v3.44.0 «ХОД ПЕРЕЖИВАЕТ» (Task 217: клиент "
+    clog("чат-сервер запущен v3.45.1 КОДЕР «ХОД ПЕРЕЖИВАЕТ» (Task 217: клиент "
          "ушёл — ход дожимается и доклад уходит; рестарт mid-хода — Шеф "
          "предупреждён) + всё прежнее ("
          "прерывает рассуждения в любой момент) + всё прежнее "
